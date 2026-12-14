@@ -13,10 +13,10 @@ services:
       - ./results:/opt/zhi_archive/results
       - ./logs:/opt/zhi_archive/logs
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     environment:
       monitor_headless: true
       archiver_headless: true
       reader_headless: true
       login_worker_headless: true
-    mem_limit: ${APP_MEM_LIMIT:-100g}
+    mem_limit: ${APP_MEM_LIMIT:-4g}

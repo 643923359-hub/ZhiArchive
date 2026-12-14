@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$InstallDir = $env:ZHIARCHIVE_INSTALL_DIR,
     [string]$Repository = $env:ZHIARCHIVE_REPOSITORY,
