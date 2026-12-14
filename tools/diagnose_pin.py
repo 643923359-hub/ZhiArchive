@@ -3,12 +3,16 @@
 import asyncio
 import json
 import os
+import socket
+import stat
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from tools.pin_protocol import MAX_BYTES, STOPPED, validate_response
 
 if TYPE_CHECKING:
     from archive.services import AppServices
@@ -102,7 +106,13 @@ def measure(item: dict[str, Any], number: int) -> Row:
             kind = block.get("type") if isinstance(block, dict) else None
             if kind == "image":
                 images += 1
-            elif kind != "text":
+                # 类型可计数，缺少可识别引用时仍标为未知。
+                if not any(
+                    isinstance(block.get(k), str) and block[k].strip()
+                    for k in ("url", "src")
+                ):
+                    other = True
+            elif kind != "text" or not isinstance(block.get("content"), str):
                 other = True
     if isinstance(content, dict) or any(
         k in item for k in ("video", "audio", "attachments", "media")
@@ -175,61 +185,188 @@ async def diagnose(services: "AppServices") -> dict[str, Any]:
     return {"status": "pending" if rows else UNKNOWN, "samples": rows}
 
 
+COMMAND = b"pin-once\n"
+HANDSHAKE_SECONDS = 3
+DIAGNOSIS_SECONDS = 315
+WRITE_SECONDS = 2
+CLEANUP_SECONDS = 1
+CLIENT_SECONDS = 325
+
+
 def check_directory() -> None:
-    """确认进程间通信目录仅属于本用户。"""
+    """只信任当前 UID 独占的真实目录。"""
     info = SOCKET.parent.lstat()
-    if SOCKET.parent.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PermissionError("Unsafe IPC directory")
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise PermissionError
+
+
+def socket_info() -> os.stat_result:
+    """拒绝链接、非套接字、其他所有者及宽松权限。"""
+    info = SOCKET.lstat()
+    if (
+        not stat.S_ISSOCK(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o600
+    ):
+        raise PermissionError
+    return info
+
+
+async def read_command(peer: socket.socket) -> bool:
+    """仅接收固定长度的单次请求。"""
+    data = b""
+    loop = asyncio.get_running_loop()
+    while len(data) < len(COMMAND):
+        chunk = await loop.sock_recv(peer, len(COMMAND) + 1 - len(data))
+        if not chunk or not COMMAND.startswith(data + chunk):
+            return False
+        data += chunk
+    return True
+
+
+async def respond(peer: socket.socket, services: "AppServices") -> None:
+    """并行等待 Reader 和断开信号，所有退出路径均回收子任务。"""
+    loop = asyncio.get_running_loop()
+    work = asyncio.create_task(diagnose(services), name="pin-diagnose")
+    disconnect = asyncio.create_task(loop.sock_recv(peer, 1), name="pin-disconnect")
+    try:
+        done, _ = await asyncio.wait(
+            (work, disconnect),
+            timeout=DIAGNOSIS_SECONDS,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if disconnect in done:
+            return
+        reply = STOPPED
+        if work in done:
+            try:
+                reply = validate_response(json.dumps(work.result()).encode())
+            except Exception:  # noqa: BLE001 - 不向诊断端暴露异常详情
+                reply = STOPPED
+    finally:
+        for task in (work, disconnect):
+            if not task.done():
+                task.cancel()
+        await asyncio.wait_for(
+            asyncio.gather(work, disconnect, return_exceptions=True), CLEANUP_SECONDS
+        )
+    await asyncio.wait_for(
+        loop.sock_sendall(peer, reply.encode() + b"\n"), WRITE_SECONDS
+    )
+
+
+def remove_owned_socket(identity_fd: int) -> None:
+    """仅在目录与路径身份仍可信时移除当前监听文件。"""
+    try:
+        check_directory()
+        if os.path.samestat(os.fstat(identity_fd), socket_info()):
+            SOCKET.unlink()
+    except OSError:
+        pass
+
+
+async def serve_once(
+    listener: socket.socket, services: "AppServices", identity_fd: int
+) -> None:
+    """串行校验握手，接受首个有效指令后关闭监听，不再排队。"""
+    loop = asyncio.get_running_loop()
+    while True:
+        peer, _ = await loop.sock_accept(listener)
+        with peer:
+            peer.setblocking(False)
+            try:
+                if not await asyncio.wait_for(read_command(peer), HANDSHAKE_SECONDS):
+                    continue
+            except (OSError, asyncio.TimeoutError):
+                continue
+            listener.close()
+            remove_owned_socket(identity_fd)
+            try:
+                await respond(peer, services)
+            except (OSError, asyncio.TimeoutError):
+                pass
+            return
 
 
 @asynccontextmanager
 async def local_bridge(services: "AppServices") -> AsyncIterator[None]:
-    """显式启用后只接受一次容器内固定指令，无网络监听。"""
+    """仅在 Linux 显式启用，绑定失败时保留原文件和正常 API。"""
     if os.getenv("ZHI_PIN_DIAGNOSTIC") != "1" or sys.platform != "linux":
         yield
         return
-    SOCKET.parent.mkdir(mode=0o700, exist_ok=True)
-    check_directory()
-    used = False
-
-    async def handle(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        """拒绝其他指令，错误不回显异常详情。"""
-        nonlocal used
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        identity_fd = None
+        service = None
         try:
-            if await asyncio.wait_for(reader.readline(), 3) != b"pin-once\n" or used:
-                return
-            used = True
             try:
-                report = await diagnose(services)
-            except Exception:  # noqa: BLE001 - 隐私边界，禁止异常详情进入输出或日志
-                report = {"status": "stopped_unknown"}
-            writer.write(json.dumps(report).encode() + b"\n")
-            await writer.drain()
-        except (OSError, ValueError, asyncio.TimeoutError):
-            return
-        finally:
-            writer.close()
-
-    server = await asyncio.start_unix_server(handle, path=SOCKET)
-    try:
-        async with server:
+                SOCKET.parent.mkdir(mode=0o700, exist_ok=True)
+                check_directory()
+                # 原生 bind 不会像部分 asyncio 版本一样移除现存套接字。
+                listener.bind(str(SOCKET))
+                # 保留 inode 引用，避免原路径被移除后编号复用。
+                identity_fd = os.open(SOCKET, os.O_PATH | os.O_NOFOLLOW)
+                identity = os.fstat(identity_fd)
+                if (
+                    not stat.S_ISSOCK(identity.st_mode)
+                    or identity.st_uid != os.getuid()
+                ):
+                    raise PermissionError
+                os.chmod(f"/proc/self/fd/{identity_fd}", 0o600)
+                if not os.path.samestat(identity, socket_info()):
+                    raise PermissionError
+                listener.setblocking(False)
+                listener.listen(32)
+                service = asyncio.create_task(
+                    serve_once(listener, services, identity_fd), name="pin-listener"
+                )
+            except OSError:
+                listener.close()
             yield
-    finally:
-        SOCKET.unlink(missing_ok=True)
+        finally:
+            try:
+                if service is not None:
+                    service.cancel()
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(service, return_exceptions=True),
+                            2 * CLEANUP_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        listener.close()
+            finally:
+                if identity_fd is not None:
+                    remove_owned_socket(identity_fd)
+                    os.close(identity_fd)
+
+
+async def exchange() -> str:
+    """限定读取总字节数，等待 EOF，拒绝多余响应；同步关闭非阻塞套接字。"""
+    check_directory()
+    socket_info()
+    loop = asyncio.get_running_loop()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.setblocking(False)
+        await loop.sock_connect(peer, str(SOCKET))
+        await loop.sock_sendall(peer, COMMAND)
+        data = bytearray()
+        while len(data) <= MAX_BYTES:
+            chunk = await loop.sock_recv(peer, MAX_BYTES + 1 - len(data))
+            if not chunk:
+                return validate_response(bytes(data))
+            data.extend(chunk)
+        return STOPPED
 
 
 async def run_live() -> str:
-    """向本机服务发送固定指令，不传递账号或凭据。"""
-    check_directory()
-    reader, writer = await asyncio.open_unix_connection(SOCKET)
+    """连接、写入、读取和关闭共享一个期限，失败后不重试。"""
     try:
-        writer.write(b"pin-once\n")
-        await writer.drain()
-        return json.dumps(json.loads(await reader.readline()))
-    finally:
-        writer.close()
+        return await asyncio.wait_for(exchange(), CLIENT_SECONDS)
+    except (OSError, asyncio.TimeoutError):
+        return STOPPED
 
 
 def self_test() -> str:

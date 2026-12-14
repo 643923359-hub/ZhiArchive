@@ -152,8 +152,7 @@ async def test_local_once(
             assert report == {"status": "cache_unknown"}
         else:
             assert report == {"status": "stopped_unknown"}
-        with pytest.raises(ValueError):
-            await pin.run_live()
+        assert await pin.run_live() == pin.STOPPED
         assert worker.queue.empty()
         if case in ("cached", "invalid"):
             context.request.get.assert_not_awaited()
