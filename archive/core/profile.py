@@ -1,6 +1,7 @@
 import html
 import math
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from enum import Enum
@@ -226,18 +227,23 @@ def build_profile_referer(
     return f"https://www.zhihu.com/people/{token}/{referer_path}"
 
 
-def clean_profile_text(value: Any, max_chars: int) -> str:
+def pin_text_field(item: dict[str, Any]) -> str:
+    """返回当前摘要规则优先读取的字段名。"""
+    return "content" if isinstance(item.get("content"), str) else "content_html"
+
+
+def clean_profile_text(value: Any, max_chars: int | None) -> str:
     """清理列表文本中的 HTML、零宽字符和连续空白。
 
     Args:
         value: 知乎响应中的原始文本。
-        max_chars: 清理后允许返回的最大字符数。
+        max_chars: 清理后允许返回的最大字符数，None 表示不裁剪。
     """
     if not isinstance(value, str):
         return ""
     text = re.sub(r"<[^>]+>", " ", html.unescape(value))
     text = re.sub(r"\s+", " ", text.replace("\u200b", " ")).strip()
-    if len(text) <= max_chars:
+    if max_chars is None or len(text) <= max_chars:
         return text
     return f"{text[: max_chars - 1].rstrip()}…"
 
@@ -443,9 +449,7 @@ def parse_pin_item(
     pin_id = str(item.get("id") or "")
     author, author_url = extract_author(item)
     statistics = extract_reaction_statistics(item)
-    raw_content = item.get("content")
-    if not isinstance(raw_content, str):
-        raw_content = item.get("content_html")
+    raw_content = item.get(pin_text_field(item))
     excerpt = clean_profile_text(
         raw_content,
         PROFILE_EXCERPT_MAX_CHARS,
@@ -586,6 +590,9 @@ def parse_profile_item(
     return parse_unknown_item(content, collected_at)
 
 
+PinObserver = Callable[[list[Any]], None]
+
+
 async def read_profile_page(
     request: APIRequestContext,
     *,
@@ -595,6 +602,7 @@ async def read_profile_page(
     limit: int,
     collection_id: str | None = None,
     timeout: int = 30_000,
+    observe_pins: PinObserver | None = None,
 ) -> ProfilePage:
     """通过当前 BrowserContext 的登录态读取一页个人内容。
 
@@ -606,8 +614,10 @@ async def read_profile_page(
         limit: 当前分页条目数。
         collection_id: 收藏夹内容列表对应的收藏夹 ID。
         timeout: 单次知乎请求的毫秒超时。
+        observe_pins: 仅本机诊断时同步统计前三条想法。
     """
     validate_profile_limit(limit)
+    diagnose = observe_pins is not None and content_type == ProfileContentType.PIN
     if content_type == ProfileContentType.COLLECTION_ITEM:
         normalized_collection_id = normalize_collection_id(collection_id or "")
         url = build_collection_items_api_url(
@@ -635,6 +645,7 @@ async def read_profile_page(
             url,
             headers={"Referer": referer},
             timeout=timeout,
+            **({"max_redirects": 0} if diagnose else {}),
         )
     except PlaywrightError as error:
         raise ProfileReadError("读取知乎个人内容失败") from error
@@ -668,6 +679,25 @@ async def read_profile_page(
     paging = payload.get("paging")
     if not isinstance(raw_items, list) or not isinstance(paging, dict):
         raise ProfileReadError("知乎个人内容响应结构异常")
+    if diagnose and observe_pins is not None:
+        barriers = (
+            "error",
+            "captcha",
+            "need_login",
+            "restricted",
+            "verify_url",
+            "need_captcha",
+            "access_denied",
+            "is_limited",
+            "login_required",
+        )
+        if (
+            any(payload.get(k) for k in barriers)
+            or payload.get("success") is False
+            or payload.get("code") in (401, 403, 429, "401", "403", "429")
+        ):
+            raise ProfilePermissionError("诊断停止")
+        observe_pins(raw_items[: min(limit, 3)])
     items = [
         parse_profile_item(item, content_type)
         for item in raw_items

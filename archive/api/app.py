@@ -9,6 +9,7 @@ from archive.api.render import templates
 from archive.config import api_settings
 from archive.mcp_server import mcp_http_app, mcp_runtime
 from archive.services import AppServices, set_current_services
+from tools.diagnose_pin import local_bridge
 
 
 def configure_cors(application: FastAPI, allowed_origins: list[str]) -> None:
@@ -38,7 +39,7 @@ async def lifespan(application: FastAPI):
     application.state.services = services
     set_current_services(services)
     try:
-        async with mcp_runtime.run():
+        async with mcp_runtime.run(), local_bridge(services):
             yield
     finally:
         set_current_services(None)

@@ -25,6 +25,7 @@ from archive.core.hot import (
     read_hot_questions,
 )
 from archive.core.profile import (
+    PinObserver,
     ProfileContentType,
     ProfilePage,
     ProfileRateLimitError,
@@ -86,6 +87,7 @@ class ProfileReaderJob:
     future: asyncio.Future[ProfilePage]
     deadline: float
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    observe_pins: PinObserver | None = None
 
 
 @dataclass
@@ -279,10 +281,12 @@ class ReaderWorker(ZhihuContentWorker):
         limit: int,
         collection_id: str | None,
         timeout: int,
+        observe_pins: PinObserver | None = None,
     ) -> ProfilePage:
         """提交一次个人列表读取并等待结果。
 
         Args:
+            observe_pins: 可选的本机想法统计回调。
             content_type: 待读取的个人内容类型。
             people: 个人列表对应的知乎用户 ID。
             offset: 当前分页偏移量。
@@ -302,6 +306,7 @@ class ReaderWorker(ZhihuContentWorker):
             collection_id=collection_id,
             future=future,
             deadline=loop.time() + timeout,
+            observe_pins=observe_pins,
         )
         try:
             self.queue.put_nowait(job)
@@ -448,6 +453,7 @@ class ReaderWorker(ZhihuContentWorker):
                 offset=job.offset,
                 limit=job.limit,
                 collection_id=job.collection_id,
+                **({"observe_pins": job.observe_pins} if job.observe_pins else {}),
                 headless=headless,
             )
             task_name = "zhi-profile-reader-request"
@@ -843,10 +849,12 @@ class ReaderWorker(ZhihuContentWorker):
         limit: int,
         collection_id: str | None,
         headless: bool,
+        observe_pins: PinObserver | None = None,
     ) -> ProfilePage:
         """使用独立 BrowserContext 读取一页知乎个人内容。
 
         Args:
+            observe_pins: 可选的本机想法统计回调。
             content_type: 待读取的个人内容类型。
             people: 个人列表对应的知乎用户 ID。
             offset: 当前分页偏移量。
@@ -889,6 +897,7 @@ class ReaderWorker(ZhihuContentWorker):
                     limit=limit,
                     collection_id=collection_id,
                     timeout=self.page_default_timeout,
+                    **({"observe_pins": observe_pins} if observe_pins else {}),
                 )
             except ProfileRateLimitError as error:
                 self._open_profile_circuit(error)

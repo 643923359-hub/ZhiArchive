@@ -15,6 +15,7 @@ services:
     ports:
       - "127.0.0.1:9090:9090"
     environment:
+      ZHI_PIN_DIAGNOSTIC: "${ZHI_PIN_DIAGNOSTIC:-0}"
       monitor_headless: true
       archiver_headless: true
       reader_headless: true
